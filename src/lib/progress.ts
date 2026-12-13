@@ -16,6 +16,8 @@ export interface DayLog {
   correct: number;
   /** Words seen for the first time (their fr-ca card). */
   newWords: number;
+  /** Follow-up cards (ca-fr, cloze) seen for the first time. */
+  followUps?: number;
 }
 
 export interface Settings {
@@ -106,7 +108,7 @@ function studyOrder(s: AppState): VocabularyItem[] {
  * Cards never seen. A word's cards unlock one per day — recognise (fr-ca), then produce
  * (ca-fr), then use it in a sentence (cloze) — so they are spaced instead of giving each
  * other away. Follow-ups (ca-fr, cloze of words already started) come first and don't count
- * against the daily limit, which is for new words.
+ * against the new-word limit; they have their own (see followUpsLeftToday).
  */
 function unseenCards(s: AppState, now: number): { followUps: StudyCard[]; newWords: StudyCard[] } {
   const today = startOfDay(now);
@@ -132,6 +134,12 @@ export function newWordsLeftToday(s: AppState, now: number): number {
   return Math.max(0, s.settings.newPerDay - used);
 }
 
+/** Follow-ups are capped too (2 per new word: its ca-fr and cloze), so a backlog can't pile up. */
+export function followUpsLeftToday(s: AppState, now: number): number {
+  const used = s.log[dayKey(now)]?.followUps ?? 0;
+  return Math.max(0, 2 * s.settings.newPerDay - used);
+}
+
 export interface QueueSummary {
   learning: number;
   review: number;
@@ -151,7 +159,8 @@ export function summarize(s: AppState, now: number): QueueSummary {
     }
   }
   const { followUps, newWords } = unseenCards(s, now);
-  return { learning, review, newCount: followUps.length + Math.min(newWordsLeftToday(s, now), newWords.length) };
+  const newCount = Math.min(followUpsLeftToday(s, now), followUps.length) + Math.min(newWordsLeftToday(s, now), newWords.length);
+  return { learning, review, newCount };
 }
 
 /** Pick the next card to study, or null when the session is done. */
@@ -170,7 +179,7 @@ export function nextCard(s: AppState, now: number, excludeId?: string): StudyCar
     pick(started.filter((c) => s.cards[c.id].phase === "review" && s.cards[c.id].due < endOfToday));
   if (first) return first;
   const { followUps, newWords } = unseenCards(s, now);
-  if (followUps.length) return followUps[0];
+  if (followUps.length && followUpsLeftToday(s, now) > 0) return followUps[0];
   if (newWords.length && newWordsLeftToday(s, now) > 0) return newWords[0];
   return pick(learning.filter((c) => s.cards[c.id].due <= now + LEARN_AHEAD_MS));
 }
@@ -195,6 +204,7 @@ export function recordAnswer(s: AppState, id: string, state: CardState, rating: 
         reviews: prev.reviews + 1,
         correct: prev.correct + (rating > 1 ? 1 : 0),
         newWords: (prev.newWords ?? 0) + (!s.cards[id] && id.endsWith("::fr-ca") ? 1 : 0),
+        followUps: (prev.followUps ?? 0) + (!s.cards[id] && !id.endsWith("::fr-ca") ? 1 : 0),
       },
     },
   };
@@ -267,4 +277,38 @@ export function totals(s: AppState): DeckProgress {
     (a, b) => ({ total: a.total + b.total, started: a.started + b.started, known: a.known + b.known }),
     { total: 0, started: 0, known: 0 },
   );
+}
+
+// ---------- motivation (study panel) ----------
+
+/** Cards answered today vs. still to do today (due reviews, learning steps, new cards). */
+export function todayGoal(s: AppState, now: number): { done: number; remaining: number } {
+  const q = summarize(s, now);
+  return { done: s.log[dayKey(now)]?.reviews ?? 0, remaining: q.learning + q.review + q.newCount };
+}
+
+/** Days with reviews among the last 7 (oldest first, today last). */
+export function lastSevenDays(s: AppState, now: number): { day: number; studied: boolean }[] {
+  const today = startOfDay(now);
+  return Array.from({ length: 7 }, (_, i) => {
+    const day = addDays(today, i - 6);
+    return { day, studied: (s.log[dayKey(day)]?.reviews ?? 0) > 0 };
+  });
+}
+
+/**
+ * Words started (first card seen), per day over the last `days` days. Counted back from today's
+ * total using each day's new words, so it also works for progress from before the log existed.
+ */
+export function wordsLearnedSeries(s: AppState, now: number, days = 30): { day: number; words: number }[] {
+  const total = allItems(s).filter((i) => s.cards[cardId(i, "fr-ca")]).length;
+  const today = startOfDay(now);
+  const out: { day: number; words: number }[] = [];
+  let words = total;
+  for (let i = 0; i < days; i++) {
+    const day = addDays(today, -i);
+    out.push({ day, words: Math.max(0, words) });
+    words -= s.log[dayKey(day)]?.newWords ?? 0;
+  }
+  return out.reverse();
 }

@@ -6,6 +6,7 @@ import { checkAnswer, isCognate, Verdict } from "@/lib/answer";
 import { nextCard, nextDueAt, recordAnswer, StudyCard, summarize } from "@/lib/progress";
 import { getState, setState, useAppState } from "@/lib/store";
 import { genderOf, VocabularyItem } from "@/data/vocabulary";
+import ProgressPanel from "@/components/ProgressPanel";
 
 const FRENCH_ACCENTS = ["é", "è", "ê", "ë", "à", "â", "î", "ï", "ô", "û", "ù", "ç", "œ"];
 
@@ -126,7 +127,13 @@ export default function StudyView() {
   const previewInterval = (r: Rating) =>
     current ? formatInterval(schedule(app.cards[current.id], r, now).due - now) : "";
 
-  if (!current) return <DoneScreen now={now} />;
+  if (!current)
+    return (
+      <div className="w-full max-w-md">
+        <DoneScreen now={now} />
+        <ProgressPanel now={now} />
+      </div>
+    );
   const item = current.item;
   const gender = genderOf(item);
   const cognate = !item.falseFriend && isCognate(item.word, item.translation);
@@ -272,6 +279,8 @@ export default function StudyView() {
           </div>
         </div>
       )}
+
+      <ProgressPanel now={now} />
     </div>
   );
 }
