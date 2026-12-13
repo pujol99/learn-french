@@ -1,0 +1,9 @@
+services:
+  frontend:
+    build: .
+    container_name: learn-french
+    restart: always
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=production
