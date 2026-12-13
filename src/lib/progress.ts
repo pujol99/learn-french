@@ -1,80 +1,136 @@
-import { vocabulary, VocabularyItem } from "@/data/vocabulary";
-import { CardState, DAY } from "@/lib/fsrs";
+import { DECKS, vocabulary, type DeckId, type VocabularyItem } from "@/data/vocabulary";
+import type { CardState } from "@/lib/fsrs";
 
-export type Direction = "fr-ca" | "ca-fr";
+/** fr-ca: recognise · ca-fr: produce · cloze: fill the blank in a French sentence */
+export type CardKind = "fr-ca" | "ca-fr" | "cloze";
 
 export interface StudyCard {
   id: string;
   item: VocabularyItem;
-  direction: Direction;
+  kind: CardKind;
 }
 
-export interface Progress {
+export interface DayLog {
+  reviews: number;
+  /** Answers rated Hard or better. */
+  correct: number;
+  /** Words seen for the first time (their fr-ca card). */
+  newWords: number;
+}
+
+export interface Settings {
+  /** New words per day. */
+  newPerDay: number;
+  decks: DeckId[];
+}
+
+export interface AppState {
   cards: Record<string, CardState>;
-  /** New cards introduced per local day, keyed by YYYY-MM-DD. */
-  newIntroduced: { day: string; count: number };
+  log: Record<string, DayLog>; // keyed by YYYY-MM-DD
+  settings: Settings;
+  customWords: VocabularyItem[];
 }
 
-export const NEW_CARDS_PER_DAY = 10;
+/** New words per day; each word then brings a Catalan → French and a sentence card on later days. */
+export const NEW_PER_DAY_OPTIONS = [3, 5, 7, 10, 15];
 /** Learning cards due within this window are shown early instead of ending the session. */
 const LEARN_AHEAD_MS = 20 * 60_000;
-const STORAGE_KEY = "vocab_progress_v1";
+/** A card counts as "well known" once it would be remembered for 3+ weeks. */
+const KNOWN_STABILITY_DAYS = 21;
 
-export const cardId = (item: VocabularyItem, direction: Direction) => `${item.word}::${direction}`;
+export const emptyState = (): AppState => ({
+  cards: {},
+  log: {},
+  settings: { newPerDay: 5, decks: DECKS.map((d) => d.id) },
+  customWords: [],
+});
 
-export const ALL_CARDS: StudyCard[] = vocabulary.flatMap((item) =>
-  (["fr-ca", "ca-fr"] as const).map((direction) => ({ id: cardId(item, direction), item, direction })),
-);
-const CARDS_BY_ID = new Map(ALL_CARDS.map((c) => [c.id, c]));
+// ---------- days ----------
 
 export function dayKey(ts: number): string {
   const d = new Date(ts);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function startOfDay(ts: number): number {
+export function startOfDay(ts: number): number {
   const d = new Date(ts);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
 }
 
-const emptyProgress = (): Progress => ({ cards: {}, newIntroduced: { day: "", count: 0 } });
-
-export function loadProgress(): Progress {
-  if (typeof window === "undefined") return emptyProgress();
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? { ...emptyProgress(), ...JSON.parse(raw) } : emptyProgress();
-  } catch {
-    return emptyProgress();
-  }
+/** Adds calendar days (safe across daylight-saving changes). */
+export function addDays(ts: number, n: number): number {
+  const d = new Date(ts);
+  d.setDate(d.getDate() + n);
+  return d.getTime();
 }
 
-export function saveProgress(p: Progress) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(p));
+// ---------- cards ----------
+
+const itemKey = (item: VocabularyItem) => (item.custom ? `custom:${item.word}` : item.word);
+export const cardId = (item: VocabularyItem, kind: CardKind) => `${itemKey(item)}::${kind}`;
+
+export const allItems = (s: AppState) => [...vocabulary, ...s.customWords];
+
+export function cardsFor(item: VocabularyItem): StudyCard[] {
+  const kinds: CardKind[] = item.example ? ["fr-ca", "ca-fr", "cloze"] : ["fr-ca", "ca-fr"];
+  return kinds.map((kind) => ({ id: cardId(item, kind), item, kind }));
 }
 
-export function newCardsLeftToday(p: Progress, now: number): number {
-  const used = p.newIntroduced.day === dayKey(now) ? p.newIntroduced.count : 0;
-  return Math.max(0, NEW_CARDS_PER_DAY - used);
+/** All cards in the decks being studied. */
+function activeCards(s: AppState): StudyCard[] {
+  const decks = new Set(s.settings.decks);
+  return allItems(s)
+    .filter((i) => decks.has(i.deck))
+    .flatMap(cardsFor);
+}
+
+const PREVIOUS_KIND: Partial<Record<CardKind, CardKind>> = { "ca-fr": "fr-ca", cloze: "ca-fr" };
+
+/** Items in a fixed study order: decks interleaved (1st of each deck, 2nd of each deck…). */
+function studyOrder(s: AppState): VocabularyItem[] {
+  const decks = new Set(s.settings.decks);
+  const position = new Map<DeckId, number>();
+  return allItems(s)
+    .filter((i) => decks.has(i.deck))
+    .map((item) => {
+      const n = position.get(item.deck) ?? 0;
+      position.set(item.deck, n + 1);
+      return { item, n, deck: DECKS.findIndex((d) => d.id === item.deck) };
+    })
+    .sort((a, b) => a.n - b.n || a.deck - b.deck)
+    .map((x) => x.item);
 }
 
 /**
- * New cards in curriculum order. The Catalan → French (production) card of a word only
- * becomes available the day after its French → Catalan card was first studied, so the two
- * directions are spaced instead of giving each other away.
+ * Cards never seen. A word's cards unlock one per day — recognise (fr-ca), then produce
+ * (ca-fr), then use it in a sentence (cloze) — so they are spaced instead of giving each
+ * other away. Follow-ups (ca-fr, cloze of words already started) come first and don't count
+ * against the daily limit, which is for new words.
  */
-function newCards(p: Progress, now: number): StudyCard[] {
+function unseenCards(s: AppState, now: number): { followUps: StudyCard[]; newWords: StudyCard[] } {
   const today = startOfDay(now);
-  return ALL_CARDS.filter((c) => {
-    if (p.cards[c.id]) return false;
-    if (c.direction === "fr-ca") return true;
-    const sibling = p.cards[cardId(c.item, "fr-ca")];
-    return !!sibling && sibling.lastReview < today;
-  });
+  const followUps: StudyCard[] = [];
+  const newWords: StudyCard[] = [];
+  for (const item of studyOrder(s)) {
+    for (const c of cardsFor(item)) {
+      if (s.cards[c.id]) continue;
+      const prev = PREVIOUS_KIND[c.kind];
+      if (!prev) newWords.push(c);
+      else {
+        const before = s.cards[cardId(item, prev)];
+        if (before && before.lastReview < today) followUps.push(c);
+      }
+      break; // later kinds of this word can't be unlocked yet
+    }
+  }
+  return { followUps, newWords };
 }
 
-const byDue = (p: Progress) => (a: string, b: string) => p.cards[a].due - p.cards[b].due;
+export function newWordsLeftToday(s: AppState, now: number): number {
+  const used = s.log[dayKey(now)]?.newWords ?? 0;
+  return Math.max(0, s.settings.newPerDay - used);
+}
 
 export interface QueueSummary {
   learning: number;
@@ -82,63 +138,133 @@ export interface QueueSummary {
   newCount: number;
 }
 
-export function summarize(p: Progress, now: number): QueueSummary {
-  const endOfToday = startOfDay(now) + DAY;
+export function summarize(s: AppState, now: number): QueueSummary {
+  const endOfToday = addDays(startOfDay(now), 1);
   let learning = 0;
   let review = 0;
-  for (const s of Object.values(p.cards)) {
-    if (s.phase === "review" ? s.due < endOfToday : s.due <= now + LEARN_AHEAD_MS) {
-      if (s.phase === "review") review++;
+  for (const c of activeCards(s)) {
+    const st = s.cards[c.id];
+    if (!st) continue;
+    if (st.phase === "review" ? st.due < endOfToday : st.due <= now + LEARN_AHEAD_MS) {
+      if (st.phase === "review") review++;
       else learning++;
     }
   }
-  return { learning, review, newCount: Math.min(newCardsLeftToday(p, now), newCards(p, now).length) };
+  const { followUps, newWords } = unseenCards(s, now);
+  return { learning, review, newCount: followUps.length + Math.min(newWordsLeftToday(s, now), newWords.length) };
 }
 
 /** Pick the next card to study, or null when the session is done. */
-export function nextCard(p: Progress, now: number, excludeId?: string): StudyCard | null {
-  const ids = Object.keys(p.cards).filter((id) => CARDS_BY_ID.has(id));
-  const endOfToday = startOfDay(now) + DAY;
-  const pick = (candidates: string[]) => {
-    const sorted = candidates.sort(byDue(p));
-    const id = sorted.find((x) => x !== excludeId) ?? sorted[0];
-    return id ? CARDS_BY_ID.get(id)! : null;
+export function nextCard(s: AppState, now: number, excludeId?: string): StudyCard | null {
+  const started = activeCards(s).filter((c) => s.cards[c.id]);
+  const endOfToday = addDays(startOfDay(now), 1);
+  const pick = (candidates: StudyCard[]) => {
+    const sorted = candidates.sort((a, b) => s.cards[a.id].due - s.cards[b.id].due);
+    return sorted.find((c) => c.id !== excludeId) ?? sorted[0] ?? null;
   };
+  const learning = started.filter((c) => s.cards[c.id].phase !== "review");
 
-  // 1. Learning cards that are due right now
-  const learningDue = ids.filter((id) => p.cards[id].phase !== "review" && p.cards[id].due <= now);
-  // 2. Reviews due today
-  const reviewsDue = ids.filter((id) => p.cards[id].phase === "review" && p.cards[id].due < endOfToday);
-  const first = pick(learningDue) ?? pick(reviewsDue);
+  // 1. Learning cards due now, 2. reviews due today, 3. new cards, 4. learning cards coming up soon
+  const first =
+    pick(learning.filter((c) => s.cards[c.id].due <= now)) ??
+    pick(started.filter((c) => s.cards[c.id].phase === "review" && s.cards[c.id].due < endOfToday));
   if (first) return first;
-
-  // 3. New cards, within the daily limit
-  if (newCardsLeftToday(p, now) > 0) {
-    const fresh = newCards(p, now);
-    if (fresh.length) return fresh[0];
-  }
-
-  // 4. Learn ahead: learning cards coming up soon
-  const soon = ids.filter((id) => p.cards[id].phase !== "review" && p.cards[id].due <= now + LEARN_AHEAD_MS);
-  return pick(soon);
+  const { followUps, newWords } = unseenCards(s, now);
+  if (followUps.length) return followUps[0];
+  if (newWords.length && newWordsLeftToday(s, now) > 0) return newWords[0];
+  return pick(learning.filter((c) => s.cards[c.id].due <= now + LEARN_AHEAD_MS));
 }
 
-/** When the next card becomes available (for the "come back later" screen). */
-export function nextDueAt(p: Progress): number | null {
-  const dues = Object.values(p.cards).map((c) => c.due);
+/** When the next card in the studied decks becomes available. */
+export function nextDueAt(s: AppState): number | null {
+  const dues = activeCards(s)
+    .map((c) => s.cards[c.id]?.due)
+    .filter((d): d is number => d !== undefined);
   return dues.length ? Math.min(...dues) : null;
 }
 
-export function recordAnswer(p: Progress, id: string, state: CardState, now: number): Progress {
-  const isNew = !p.cards[id];
-  const today = dayKey(now);
-  const prevCount = p.newIntroduced.day === today ? p.newIntroduced.count : 0;
+export function recordAnswer(s: AppState, id: string, state: CardState, rating: number, now: number): AppState {
+  const day = dayKey(now);
+  const prev = s.log[day] ?? { reviews: 0, correct: 0, newWords: 0 };
   return {
-    cards: { ...p.cards, [id]: state },
-    newIntroduced: { day: today, count: isNew ? prevCount + 1 : prevCount },
+    ...s,
+    cards: { ...s.cards, [id]: state },
+    log: {
+      ...s.log,
+      [day]: {
+        reviews: prev.reviews + 1,
+        correct: prev.correct + (rating > 1 ? 1 : 0),
+        newWords: (prev.newWords ?? 0) + (!s.cards[id] && id.endsWith("::fr-ca") ? 1 : 0),
+      },
+    },
   };
 }
 
-export function masteredCount(p: Progress): number {
-  return Object.values(p.cards).filter((c) => c.phase === "review" && c.stability >= 21).length;
+// ---------- stats ----------
+
+/** Consecutive days with at least one review, ending today (or yesterday if today has none yet). */
+export function streak(s: AppState, now: number): number {
+  let day = startOfDay(now);
+  if (!s.log[dayKey(day)]?.reviews) day = addDays(day, -1);
+  let n = 0;
+  while (s.log[dayKey(day)]?.reviews) {
+    n++;
+    day = addDays(day, -1);
+  }
+  return n;
+}
+
+/** Share of answers rated Hard or better over the last `days` days, or null with no reviews. */
+export function retention(s: AppState, now: number, days = 30): number | null {
+  let reviews = 0;
+  let correct = 0;
+  for (let i = 0; i < days; i++) {
+    const l = s.log[dayKey(addDays(now, -i))];
+    if (l) {
+      reviews += l.reviews;
+      correct += l.correct;
+    }
+  }
+  return reviews ? correct / reviews : null;
+}
+
+/** Reviews due on each of the next `days` days (today includes anything overdue). */
+export function forecast(s: AppState, now: number, days = 7): { day: number; count: number }[] {
+  const start = startOfDay(now);
+  const out = Array.from({ length: days }, (_, i) => ({ day: addDays(start, i), count: 0 }));
+  for (const c of activeCards(s)) {
+    const st = s.cards[c.id];
+    if (!st) continue;
+    const idx = out.findIndex((_, i) => st.due < (out[i + 1]?.day ?? addDays(start, days)));
+    if (idx >= 0) out[idx].count++;
+  }
+  return out;
+}
+
+export interface DeckProgress {
+  total: number;
+  started: number;
+  known: number;
+}
+
+export function deckProgress(s: AppState, deck: DeckId): DeckProgress {
+  const cards = allItems(s)
+    .filter((i) => i.deck === deck)
+    .flatMap(cardsFor);
+  let started = 0;
+  let known = 0;
+  for (const c of cards) {
+    const st = s.cards[c.id];
+    if (!st) continue;
+    started++;
+    if (st.phase === "review" && st.stability >= KNOWN_STABILITY_DAYS) known++;
+  }
+  return { total: cards.length, started, known };
+}
+
+export function totals(s: AppState): DeckProgress {
+  return DECKS.map((d) => deckProgress(s, d.id)).reduce(
+    (a, b) => ({ total: a.total + b.total, started: a.started + b.started, known: a.known + b.known }),
+    { total: 0, started: 0, known: 0 },
+  );
 }

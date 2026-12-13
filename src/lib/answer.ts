@@ -47,3 +47,27 @@ export function checkAnswer(guess: string, expected: string, articleRequired: bo
   if (alts.map(loose).includes(loose(g))) return "accent";
   return "wrong";
 }
+
+function levenshtein(a: string, b: string): number {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return row[b.length];
+}
+
+const core = (s: string) => loose(stripArticle(normalize(s.split("/")[0])));
+
+/** True when the French and Catalan words look alike (e.g. "la porte" / "la porta"). */
+export function isCognate(fr: string, ca: string): boolean {
+  const a = core(fr);
+  const b = core(ca);
+  if (a.length < 3 || b.length < 3) return a === b;
+  return 1 - levenshtein(a, b) / Math.max(a.length, b.length) >= 0.6;
+}
